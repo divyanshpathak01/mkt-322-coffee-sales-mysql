@@ -1,3 +1,4 @@
+from pathlib import Path
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -801,39 +802,23 @@ def show_generic_field(column, current_value=None, key_prefix="field"):
 # MYSQL TABLE SELECTION
 # ============================================================
 
-mysql_tables = get_mysql_tables()
+try:
+    mysql_configured = "mysql" in st.secrets
+except FileNotFoundError:
+    mysql_configured = False
 
-if not mysql_tables:
-    st.error(
-        "No tables were found in coffee_sales_db, or the database "
-        "connection failed. Check MySQL Server and your database."
+if mysql_configured:
+    mysql_tables = get_mysql_tables()
+    if "sales_transactions" not in mysql_tables:
+        st.error("The connected database must contain the sales_transactions table.")
+        st.stop()
+    crud_table = st.sidebar.selectbox(
+        "Select table for CRUD", mysql_tables, index=mysql_tables.index("sales_transactions")
     )
-    st.stop()
-
-if "sales_transactions" not in mysql_tables:
-    st.error(
-        "The sales_transactions table is required for the existing "
-        "sales analytics dashboard."
-    )
-    st.stop()
-
-# This selector controls the generic CRUD section.
-default_index = (
-    mysql_tables.index("sales_transactions")
-    if "sales_transactions" in mysql_tables
-    else 0
-)
-
-crud_table = st.sidebar.selectbox(
-    "Select table for CRUD",
-    options=mysql_tables,
-    index=default_index
-)
-
-st.sidebar.caption("Connected database: coffee_sales_db")
-
-# Existing analytics and charts continue to use sales_transactions.
-df = load_data("sales_transactions")
+    df = load_data("sales_transactions")
+else:
+    st.sidebar.caption("Data source: published Sales.csv snapshot (read-only)")
+    df = pd.read_csv(Path(__file__).with_name("Sales.csv"), sep=";", parse_dates=["transaction_date"])
 
 if df.empty:
     st.warning(
@@ -1094,204 +1079,105 @@ daily_sales = (
 # DASHBOARD TABS
 # ============================================================
 
-overview, products, sql_analysis, manage = st.tabs(
-    [
-        "Overview",
-        "Product Analytics",
-        "SQL Analysis",
-        "Manage Records"
-    ]
-)
-
+tab_names = ["Overview", "Product Analytics", "SQL Analysis"]
+if mysql_configured:
+    tab_names.append("Manage Records")
+tabs = st.tabs(tab_names)
+overview, products, sql_analysis = tabs[:3]
 
 # ============================================================
 # ============================================================
 # MANAGE RECORDS — CRUD FOR ALL MYSQL TABLES
 # ============================================================
 
-with manage:
+if mysql_configured:
+    with tabs[3]:
 
-    render_html('<div class="section-title">Manage Records</div>')
-    render_html(
-        '<div class="section-description">'
-        'Create, view, update and delete records in any table '
-        'inside the connected MySQL database.'
-        '</div>'
-    )
-
-    if "flash" in st.session_state:
-        st.success(st.session_state.pop("flash"))
-
-    st.subheader(f"Selected table: {crud_table}")
-
-    schema_columns, primary_keys = get_table_schema(crud_table)
-    table_df = read_table(crud_table)
-
-    if not schema_columns:
-        st.error("Could not retrieve the selected table's columns.")
-
-    else:
-        action = st.radio(
-            "Operation",
-            ["View", "Add", "Update", "Delete"],
-            horizontal=True,
-            key="generic_crud_action"
+        render_html('<div class="section-title">Manage Records</div>')
+        render_html(
+            '<div class="section-description">'
+            'Create, view, update and delete records in any table '
+            'inside the connected MySQL database.'
+            '</div>'
         )
 
-        # ---------------- READ ----------------
-        if action == "View":
-            search_text = st.text_input(
-                "Search records",
-                placeholder="Search across all columns"
+        if "flash" in st.session_state:
+            st.success(st.session_state.pop("flash"))
+
+        st.subheader(f"Selected table: {crud_table}")
+
+        schema_columns, primary_keys = get_table_schema(crud_table)
+        table_df = read_table(crud_table)
+
+        if not schema_columns:
+            st.error("Could not retrieve the selected table's columns.")
+
+        else:
+            action = st.radio(
+                "Operation",
+                ["View", "Add", "Update", "Delete"],
+                horizontal=True,
+                key="generic_crud_action"
             )
 
-            view_df = table_df.copy()
-
-            if search_text and not view_df.empty:
-                mask = view_df.astype(str).apply(
-                    lambda column: column.str.contains(
-                        search_text,
-                        case=False,
-                        na=False,
-                        regex=False
-                    )
-                ).any(axis=1)
-                view_df = view_df[mask]
-
-            st.caption(f"Records found: {len(view_df):,}")
-            st.dataframe(
-                view_df,
-                use_container_width=True,
-                hide_index=True
-            )
-
-        # ---------------- CREATE ----------------
-        elif action == "Add":
-            st.write("Enter values for the new record.")
-
-            with st.form(f"add_form_{crud_table}"):
-                add_values = []
-
-                for column in schema_columns:
-                    value = show_generic_field(
-                        column,
-                        key_prefix=f"add_{crud_table}"
-                    )
-                    add_values.append(value)
-
-                add_submit = st.form_submit_button(
-                    "Add record",
-                    type="primary"
+            # ---------------- READ ----------------
+            if action == "View":
+                search_text = st.text_input(
+                    "Search records",
+                    placeholder="Search across all columns"
                 )
 
-            if add_submit:
-                try:
-                    converted_values = [
-                        convert_input(value, column)
-                        for column, value in zip(
-                            schema_columns, add_values
+                view_df = table_df.copy()
+
+                if search_text and not view_df.empty:
+                    mask = view_df.astype(str).apply(
+                        lambda column: column.str.contains(
+                            search_text,
+                            case=False,
+                            na=False,
+                            regex=False
                         )
-                    ]
+                    ).any(axis=1)
+                    view_df = view_df[mask]
 
-                    success, message = insert_generic(
-                        crud_table,
-                        schema_columns,
-                        converted_values
-                    )
-
-                    if success:
-                        st.session_state["flash"] = message
-                        st.rerun()
-                    else:
-                        st.error(message)
-
-                except (ValueError, TypeError) as error:
-                    st.error(str(error))
-
-        # ---------------- UPDATE ----------------
-        elif action == "Update":
-            if not primary_keys:
-                st.warning(
-                    "This table has no primary key. "
-                    "Update is disabled to avoid changing the wrong row."
+                st.caption(f"Records found: {len(view_df):,}")
+                st.dataframe(
+                    view_df,
+                    use_container_width=True,
+                    hide_index=True
                 )
 
-            elif table_df.empty:
-                st.info("There are no records to update.")
+            # ---------------- CREATE ----------------
+            elif action == "Add":
+                st.write("Enter values for the new record.")
 
-            else:
-                key_records = table_df[primary_keys].to_dict("records")
-
-                key_labels = [
-                    " | ".join(
-                        f"{key}={display_field_value(record[key])}"
-                        for key in primary_keys
-                    )
-                    for record in key_records
-                ]
-
-                selected_label = st.selectbox(
-                    "Select record to update",
-                    key_labels,
-                    key=f"update_select_{crud_table}"
-                )
-                selected_index = key_labels.index(selected_label)
-                original_row = table_df.iloc[selected_index]
-
-                original_key_values = [
-                    original_row[key] for key in primary_keys
-                ]
-
-                st.caption(
-                    "Primary-key columns are protected and cannot be edited here."
-                )
-
-                with st.form(f"update_form_{crud_table}"):
-                    update_values = []
+                with st.form(f"add_form_{crud_table}"):
+                    add_values = []
 
                     for column in schema_columns:
-                        field = column["Field"]
+                        value = show_generic_field(
+                            column,
+                            key_prefix=f"add_{crud_table}"
+                        )
+                        add_values.append(value)
 
-                        if field in primary_keys:
-                            st.text_input(
-                                f"{field} (PRIMARY KEY)",
-                                value=display_field_value(original_row[field]),
-                                disabled=True,
-                                key=f"update_pk_{crud_table}_{field}"
-                            )
-                            update_values.append(OMIT_VALUE)
-                        else:
-                            value = show_generic_field(
-                                column,
-                                original_row[field],
-                                key_prefix=f"update_{crud_table}"
-                            )
-                            update_values.append(value)
-
-                    update_submit = st.form_submit_button(
-                        "Save changes",
+                    add_submit = st.form_submit_button(
+                        "Add record",
                         type="primary"
                     )
 
-                if update_submit:
+                if add_submit:
                     try:
-                        converted_values = []
+                        converted_values = [
+                            convert_input(value, column)
+                            for column, value in zip(
+                                schema_columns, add_values
+                            )
+                        ]
 
-                        for column, value in zip(
-                            schema_columns, update_values
-                        ):
-                            if value is OMIT_VALUE:
-                                converted_values.append(OMIT_VALUE)
-                            else:
-                                converted_values.append(
-                                    convert_input(value, column)
-                                )
-
-                        success, message = update_generic(
+                        success, message = insert_generic(
                             crud_table,
                             schema_columns,
-                            primary_keys,
-                            original_key_values,
                             converted_values
                         )
 
@@ -1304,69 +1190,165 @@ with manage:
                     except (ValueError, TypeError) as error:
                         st.error(str(error))
 
-        # ---------------- DELETE ----------------
-        elif action == "Delete":
-            if not primary_keys:
-                st.warning(
-                    "This table has no primary key. "
-                    "Delete is disabled to avoid deleting the wrong row."
-                )
-
-            elif table_df.empty:
-                st.info("There are no records to delete.")
-
-            else:
-                key_records = table_df[primary_keys].to_dict("records")
-
-                key_labels = [
-                    " | ".join(
-                        f"{key}={display_field_value(record[key])}"
-                        for key in primary_keys
-                    )
-                    for record in key_records
-                ]
-
-                selected_label = st.selectbox(
-                    "Select record to delete",
-                    key_labels,
-                    key=f"delete_select_{crud_table}"
-                )
-                selected_index = key_labels.index(selected_label)
-                selected_row = table_df.iloc[selected_index]
-
-                key_values = [
-                    selected_row[key] for key in primary_keys
-                ]
-
-                st.write("Selected record:")
-                st.dataframe(
-                    table_df.iloc[[selected_index]],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                confirm = st.checkbox(
-                    "I confirm that I want to permanently delete this record.",
-                    key=f"confirm_delete_{crud_table}"
-                )
-
-                if st.button(
-                    "Delete record",
-                    type="primary",
-                    disabled=not confirm,
-                    key=f"delete_button_{crud_table}"
-                ):
-                    success, message = delete_generic(
-                        crud_table,
-                        primary_keys,
-                        key_values
+            # ---------------- UPDATE ----------------
+            elif action == "Update":
+                if not primary_keys:
+                    st.warning(
+                        "This table has no primary key. "
+                        "Update is disabled to avoid changing the wrong row."
                     )
 
-                    if success:
-                        st.session_state["flash"] = message
-                        st.rerun()
-                    else:
-                        st.error(message)
+                elif table_df.empty:
+                    st.info("There are no records to update.")
+
+                else:
+                    key_records = table_df[primary_keys].to_dict("records")
+
+                    key_labels = [
+                        " | ".join(
+                            f"{key}={display_field_value(record[key])}"
+                            for key in primary_keys
+                        )
+                        for record in key_records
+                    ]
+
+                    selected_label = st.selectbox(
+                        "Select record to update",
+                        key_labels,
+                        key=f"update_select_{crud_table}"
+                    )
+                    selected_index = key_labels.index(selected_label)
+                    original_row = table_df.iloc[selected_index]
+
+                    original_key_values = [
+                        original_row[key] for key in primary_keys
+                    ]
+
+                    st.caption(
+                        "Primary-key columns are protected and cannot be edited here."
+                    )
+
+                    with st.form(f"update_form_{crud_table}"):
+                        update_values = []
+
+                        for column in schema_columns:
+                            field = column["Field"]
+
+                            if field in primary_keys:
+                                st.text_input(
+                                    f"{field} (PRIMARY KEY)",
+                                    value=display_field_value(original_row[field]),
+                                    disabled=True,
+                                    key=f"update_pk_{crud_table}_{field}"
+                                )
+                                update_values.append(OMIT_VALUE)
+                            else:
+                                value = show_generic_field(
+                                    column,
+                                    original_row[field],
+                                    key_prefix=f"update_{crud_table}"
+                                )
+                                update_values.append(value)
+
+                        update_submit = st.form_submit_button(
+                            "Save changes",
+                            type="primary"
+                        )
+
+                    if update_submit:
+                        try:
+                            converted_values = []
+
+                            for column, value in zip(
+                                schema_columns, update_values
+                            ):
+                                if value is OMIT_VALUE:
+                                    converted_values.append(OMIT_VALUE)
+                                else:
+                                    converted_values.append(
+                                        convert_input(value, column)
+                                    )
+
+                            success, message = update_generic(
+                                crud_table,
+                                schema_columns,
+                                primary_keys,
+                                original_key_values,
+                                converted_values
+                            )
+
+                            if success:
+                                st.session_state["flash"] = message
+                                st.rerun()
+                            else:
+                                st.error(message)
+
+                        except (ValueError, TypeError) as error:
+                            st.error(str(error))
+
+            # ---------------- DELETE ----------------
+            elif action == "Delete":
+                if not primary_keys:
+                    st.warning(
+                        "This table has no primary key. "
+                        "Delete is disabled to avoid deleting the wrong row."
+                    )
+
+                elif table_df.empty:
+                    st.info("There are no records to delete.")
+
+                else:
+                    key_records = table_df[primary_keys].to_dict("records")
+
+                    key_labels = [
+                        " | ".join(
+                            f"{key}={display_field_value(record[key])}"
+                            for key in primary_keys
+                        )
+                        for record in key_records
+                    ]
+
+                    selected_label = st.selectbox(
+                        "Select record to delete",
+                        key_labels,
+                        key=f"delete_select_{crud_table}"
+                    )
+                    selected_index = key_labels.index(selected_label)
+                    selected_row = table_df.iloc[selected_index]
+
+                    key_values = [
+                        selected_row[key] for key in primary_keys
+                    ]
+
+                    st.write("Selected record:")
+                    st.dataframe(
+                        table_df.iloc[[selected_index]],
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    confirm = st.checkbox(
+                        "I confirm that I want to permanently delete this record.",
+                        key=f"confirm_delete_{crud_table}"
+                    )
+
+                    if st.button(
+                        "Delete record",
+                        type="primary",
+                        disabled=not confirm,
+                        key=f"delete_button_{crud_table}"
+                    ):
+                        success, message = delete_generic(
+                            crud_table,
+                            primary_keys,
+                            key_values
+                        )
+
+                        if success:
+                            st.session_state["flash"] = message
+                            st.rerun()
+                        else:
+                            st.error(message)
 
 
 
